@@ -125,6 +125,87 @@ _is_consumer_rdna = _arch.startswith(("gfx11", "gfx120"))
 _use_triton_w4a16 = _is_consumer_rdna or _arch == "gfx942"
 _TRITON_W4A16_NUM_WARPS = 8
 
+# Tuned triton_kernels opt_flags for the gfx942 W4A16 MoE. The default heuristic
+# picks one tile per GEMM regardless of how many tokens are routed, which leaves
+# decode-sized batches (<= 256 tokens) well below what the hardware can do. These
+# constraints were swept on MI325X (gfx942) for MiniMax-M3.1-Flash at TP2:
+#   key   = (num_experts, hidden_size, per-rank intermediate_size)
+#   value = {gemm: {token bucket: opt_flags constraints}}
+# Only shapes that were measured end to end are listed; any other model, TP size,
+# or a token count above the largest bucket keeps the default heuristic.
+# Set SGLANG_GFX942_W4A16_TUNED=0 to disable.
+_GFX942_W4A16_TUNED = _arch == "gfx942" and get_bool_env_var(
+    "SGLANG_GFX942_W4A16_TUNED", "true"
+)
+_GFX942_W4A16_FLAGS = {
+    (128, 6144, 1536): {
+        "w13": {
+            1: dict(block_m=64, block_n=128, block_k=128, num_warps=8, split_k=1),
+            8: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
+            32: dict(block_m=16, block_n=128, block_k=256),
+            128: dict(block_m=16, block_n=128, block_k=256, num_warps=8, split_k=1),
+        },
+        "w2": {
+            1: {},
+            8: {},
+            32: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            128: dict(block_m=16, block_n=128, num_warps=4, split_k=1),
+        },
+    },
+}
+# Tuned entries that ran out of LDS on this device (64 KiB on gfx942); they fall
+# back to the default heuristic for the rest of the process.
+_GFX942_W4A16_BAD: set = set()
+
+
+def _gfx942_w4a16_bucket(num_tokens: int):
+    """Smallest tuned token bucket covering num_tokens, or None above the table."""
+    for bucket, limit in ((1, 4), (8, 16), (32, 64), (128, 256)):
+        if num_tokens <= limit:
+            return bucket
+    return None
+
+
+def _gfx942_w4a16_flags(key: tuple, gemm: str, num_tokens: int) -> dict:
+    if not _GFX942_W4A16_TUNED:
+        return {}
+    table = _GFX942_W4A16_FLAGS.get(key)
+    bucket = _gfx942_w4a16_bucket(num_tokens)
+    if table is None or bucket is None or (key, gemm, bucket) in _GFX942_W4A16_BAD:
+        return {}
+    return table[gemm][bucket]
+
+
+def _gfx942_w4a16_mark_bad(key: tuple, gemm: str, num_tokens: int) -> None:
+    bucket = _gfx942_w4a16_bucket(num_tokens)
+    if (key, gemm, bucket) not in _GFX942_W4A16_BAD:
+        _GFX942_W4A16_BAD.add((key, gemm, bucket))
+        logger.warning(
+            "gfx942 W4A16 tuned opt_flags %s for %s %s bucket %s ran out of LDS; "
+            "falling back to the default heuristic.",
+            _GFX942_W4A16_FLAGS[key][gemm][bucket],
+            key,
+            gemm,
+            bucket,
+        )
+
+
+def _gfx942_w4a16_matmul(key: tuple, gemm: str, num_tokens: int, run):
+    """Call run() under the tuned opt_flags for this shape, if there are any."""
+    flags = _gfx942_w4a16_flags(key, gemm, num_tokens)
+    if not flags:
+        return run()
+
+    from triton.runtime.errors import OutOfResources
+    from triton_kernels.matmul_details.opt_flags import scoped_opt_flags_constraints
+
+    try:
+        with scoped_opt_flags_constraints(flags):
+            return run()
+    except OutOfResources:
+        _gfx942_w4a16_mark_bad(key, gemm, num_tokens)
+        return run()
+
 
 def _clamped_swiglu_oai(
     gate_up: torch.Tensor, intermediate_size: int, alpha: float, limit: float
@@ -1304,13 +1385,19 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         ragged = make_ragged_tensor_metadata(counts[:-1], num_tokens * top_k)
         gammas = topk_weights.reshape(-1).to(torch.float32)[combine]
 
-        gate_up = matmul(
-            x,
-            self.w13_triton_weight,
-            None,
-            a_ragged_metadata=ragged,
-            gather_indx=gather,
-            precision_config=self.w13_precision_config,
+        tuned_key = (self.num_experts, x.shape[-1], self.intermediate_size)
+        gate_up = _gfx942_w4a16_matmul(
+            tuned_key,
+            "w13",
+            num_tokens,
+            lambda: matmul(
+                x,
+                self.w13_triton_weight,
+                None,
+                a_ragged_metadata=ragged,
+                gather_indx=gather,
+                precision_config=self.w13_precision_config,
+            ),
         )
         if self._w4a16_clamp_limit:
             act = _clamped_swiglu_oai(
@@ -1326,14 +1413,19 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
                 device=x.device,
             )
             silu_and_mul(gate_up.view(-1, 2 * self.intermediate_size), act)
-        out = matmul(
-            act,
-            self.w2_triton_weight,
-            None,
-            a_ragged_metadata=ragged,
-            scatter_indx=combine,
-            gammas=gammas,
-            precision_config=self.w2_precision_config,
+        out = _gfx942_w4a16_matmul(
+            tuned_key,
+            "w2",
+            num_tokens,
+            lambda: matmul(
+                act,
+                self.w2_triton_weight,
+                None,
+                a_ragged_metadata=ragged,
+                scatter_indx=combine,
+                gammas=gammas,
+                precision_config=self.w2_precision_config,
+            ),
         )
         # The scatter writes row i to flat slot combine[i] (num_tokens * top_k
         # rows) without reducing over top_k, so do the reduction here.
