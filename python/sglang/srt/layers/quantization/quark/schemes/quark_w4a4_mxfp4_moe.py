@@ -226,6 +226,23 @@ def _w4a16_opt_flags_scope(shape_key, gemm: str, num_tokens: int):
     return scoped_opt_flags_constraints(flags)
 
 
+# On gfx942 the PyTorch glue around the two W4A16 GEMMs (routing prep, clamped
+# SwiGLU, top_k reduction) is ~30 tiny launches per layer, about as much GPU time as
+# the GEMMs at decode batch sizes. quark_w4a16_moe_glue fuses each group into one
+# Triton kernel. Set SGLANG_GFX942_W4A16_FUSED_GLUE=0 to use the PyTorch ops.
+_GFX942_W4A16_FUSED_GLUE = _arch == "gfx942" and get_bool_env_var(
+    "SGLANG_GFX942_W4A16_FUSED_GLUE", "true"
+)
+
+
+def _gfx942_w4a16_glue():
+    if not _GFX942_W4A16_FUSED_GLUE:
+        return None
+    from sglang.srt.layers.quantization.quark.schemes import quark_w4a16_moe_glue
+
+    return quark_w4a16_moe_glue
+
+
 def _clamped_swiglu_oai(
     gate_up: torch.Tensor, intermediate_size: int, alpha: float, limit: float
 ) -> torch.Tensor:
@@ -320,7 +337,6 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
-
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
 
         original_weight_loader = extra_weight_attrs.get("weight_loader")
@@ -1394,15 +1410,26 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         # stays on device (no bincount) so this is CUDA-graph capturable.
         # -1 ids (experts on other EP ranks) go to an extra bucket that sorts last,
         # gets no GEMM rows, and is zeroed before the top_k reduction.
-        flat_ids = topk_ids.reshape(-1).to(torch.int64)
-        valid = flat_ids >= 0
-        flat_ids = torch.where(valid, flat_ids, self.num_experts)
-        combine = torch.argsort(flat_ids, stable=True).to(torch.int32)
-        gather = torch.div(combine, top_k, rounding_mode="trunc")
-        counts = torch.zeros(self.num_experts + 1, dtype=torch.int32, device=x.device)
-        counts.scatter_add_(0, flat_ids, torch.ones_like(flat_ids, dtype=torch.int32))
+        glue = _gfx942_w4a16_glue()
+        if glue is not None and num_tokens * top_k <= glue.ROUTE_MAX_SLOTS:
+            # One kernel for the whole routing prep (decode / verify batches).
+            combine, gather, gammas, counts = glue.route_slots(
+                topk_ids, topk_weights, self.num_experts
+            )
+        else:
+            flat_ids = topk_ids.reshape(-1).to(torch.int64)
+            valid = flat_ids >= 0
+            flat_ids = torch.where(valid, flat_ids, self.num_experts)
+            combine = torch.argsort(flat_ids, stable=True).to(torch.int32)
+            gather = torch.div(combine, top_k, rounding_mode="trunc")
+            counts = torch.zeros(
+                self.num_experts + 1, dtype=torch.int32, device=x.device
+            )
+            counts.scatter_add_(
+                0, flat_ids, torch.ones_like(flat_ids, dtype=torch.int32)
+            )
+            gammas = topk_weights.reshape(-1).to(torch.float32)[combine]
         ragged = make_ragged_tensor_metadata(counts[:-1], num_tokens * top_k)
-        gammas = topk_weights.reshape(-1).to(torch.float32)[combine]
 
         shape_key = (self.num_experts, x.shape[-1], self.intermediate_size)
         with _w4a16_opt_flags_scope(shape_key, "w13", num_tokens):
@@ -1415,7 +1442,10 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
                 precision_config=self.w13_precision_config,
             )
         if self._w4a16_clamp_limit:
-            act = _clamped_swiglu_oai(
+            swiglu = (
+                glue.clamped_swiglu_oai if glue is not None else _clamped_swiglu_oai
+            )
+            act = swiglu(
                 gate_up,
                 self.intermediate_size,
                 self._w4a16_alpha,
@@ -1440,6 +1470,10 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             )
         # The scatter writes row i to flat slot combine[i] (num_tokens * top_k
         # rows) without reducing over top_k, so do the reduction here.
+        if glue is not None:
+            return StandardCombineInput(
+                hidden_states=glue.reduce_topk(out, topk_ids, x.dtype)
+            )
         out = out.view(num_tokens, top_k, -1)
-        out = out.masked_fill(~valid.view(num_tokens, top_k, 1), 0).sum(dim=1)
+        out = out.masked_fill((topk_ids < 0).view(num_tokens, top_k, 1), 0).sum(dim=1)
         return StandardCombineInput(hidden_states=out.to(x.dtype))
