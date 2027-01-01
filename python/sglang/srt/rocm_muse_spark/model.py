@@ -674,6 +674,8 @@ class MuseSpark1xAttention(nn.Module):
         self.ulysses_o_weight = None
         self.ulysses_qkv_fp8 = None
         self.ulysses_o_fp8 = None
+        # This rank's rows of ulysses_qkv_fp8 (views), read by the decode / verify QKV projection.
+        self.qkv_fp8_shard = None
 
         if self.use_o_gate:
             self.qkv_proj = QKVOGateParallelLinear(
@@ -800,6 +802,12 @@ class MuseSpark1xAttention(nn.Module):
             q, k = self.rotary_emb(positions, q, k)
         return q, k
 
+    def qkv_fp8_weight(self):
+        """The FP8 copy of this rank's QKV weight, or None: a view of the gathered copy when there is one."""
+        if self.qkv_fp8_shard is not None:
+            return self.qkv_fp8_shard
+        return _stage_fp8_weight(self.qkv_proj)
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -827,9 +835,7 @@ class MuseSpark1xAttention(nn.Module):
             kv_written = True
         else:
             qkv_fp8 = (
-                _stage_fp8_weight(self.qkv_proj)
-                if x_fp8 is not None or prefill_fp8
-                else None
+                self.qkv_fp8_weight() if x_fp8 is not None or prefill_fp8 else None
             )
             if (
                 qkv_fp8 is not None
@@ -1928,7 +1934,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
         prepared alike), None when it stays BF16; the gathered-shard attention projects the gather, not the shard."""
         attn = self.self_attn
         if sp is None:
-            return attn.qkv_proj.small_m_fp8_weight
+            return attn.qkv_fp8_weight()
         return attn.ulysses_qkv_fp8 if ulysses_prepared(attn) else None
 
     def _can_fuse_unpool_boundary(
@@ -2255,8 +2261,12 @@ class MuseSparkTextForCausalLM(nn.Module):
         # weights load: tiled small-M GEMMs for the attention O projection and the
         # DFlash draft's MLP (the draft loads after the target, in this process),
         # and the draft MLP's M = 24 GEMMs on the aiter Triton a16w16 kernel.
-        # The O projection's FP8 copy serves the prefill GEMMs only.
-        fp8_shapes = _FP8W_LINEAR_SHAPES + (
+        # The O projection's FP8 copy serves the prefill GEMMs only. QKV needs no copy of its own
+        # where prepare_ulysses keeps a row-major gathered one.
+        qkv_shared = (
+            ulysses_enabled() and _PREFILL_DENSE_FP8 and not _PREFILL_FP8_PRESHUFFLE
+        )
+        fp8_shapes = (() if qkv_shared else _FP8W_LINEAR_SHAPES) + (
             _ROWMAJOR_LINEAR_SHAPES if _PREFILL_DENSE_FP8 else ()
         )
         register_gfx950_unquantized_gemm_shapes(

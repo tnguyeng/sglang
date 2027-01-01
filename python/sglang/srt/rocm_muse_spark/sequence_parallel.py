@@ -778,6 +778,12 @@ def prepare_ulysses(attention, fp8: bool) -> None:
     attention.ulysses_o_weight = None if fp8 else o
     attention.ulysses_qkv_fp8 = _ulysses_fp8_weight(qkv) if fp8 else None
     attention.ulysses_o_fp8 = _ulysses_fp8_weight(o) if fp8 else None
+    if fp8 and not _ULYSSES_FP8_PRESHUFFLE:
+        # One scale per output channel, so this rank's rows are the FP8 copy of its own shard.
+        rows = attention.qkv_proj.weight.shape[0]
+        attention.qkv_fp8_shard = tuple(
+            t[group.rank_in_group * rows :][:rows] for t in attention.ulysses_qkv_fp8
+        )
     _make_tlx_workspace()
 
 
