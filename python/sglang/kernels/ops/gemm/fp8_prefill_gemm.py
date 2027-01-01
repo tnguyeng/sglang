@@ -34,19 +34,21 @@ _MIN_ROWS = {(18432, 8192): 129, (8192, 8192): 129}
 _ROW_QUANT_CONFIGS = {2048: (1, 2), 4096: (1, 2), 8192: (1, 4)}
 _gemm_a8w8_ck = None
 # (N, K) -> the row counts M at which an [N, K] weight's GEMM runs on hipBLASLt's row-wise FP8 GEMM; every other
-# (N, K, M) runs the CK kernel. hipBLASLt takes 0.61-0.84x of the CK default's time at these widths (measured cold on
-# MI355X), with the same FP32 accumulation in another K order: its BF16 outputs are bitwise equal to CK's at 10 of
-# the 16 widths and at most one ulp apart at the other 6. The rows are the widths Muse Spark's TP4 sequence-parallel prefill launches: torch._scaled_mm runs hipBLASLt's heuristic
+# (N, K, M) runs the CK kernel. hipBLASLt takes 0.51-0.84x of the CK default's time at these widths (measured cold on
+# MI355X), with the same FP32 accumulation in another K order: its BF16 outputs are bitwise equal to CK's at most
+# widths and at most one ulp apart at the others. The rows are the widths Muse Spark's TP4 and TP8 sequence-parallel prefills launch: torch._scaled_mm runs hipBLASLt's heuristic
 # for every (M, N, K) it has not seen (0.1-0.3 ms of host time, CK 0.02 ms) and the first call of a width can load a
 # solution for up to ~1.2 s (``warm_hipblaslt_widths``), so only fixed widths take it.
 HIPBLASLT_ROWS = {
-    # MoE pooler / unpooler: the shard widths of full 8K / 12K / 16K chunks.
-    (4096, 8192): frozenset({2048, 3072, 4096}),
-    (8192, 4096): frozenset({2048, 3072, 4096}),
-    # Gathered Ulysses QKV: the shard widths of 2K-8K passes and the QKV chunks of a pipelined 16K chunk's shard.
-    (18432, 8192): frozenset({512, 1024, 1536, 2048, 2560}),
+    # MoE pooler / unpooler: the shard widths of full 8K / 12K / 16K chunks, and of a 32512-token chunk at
+    # TP8 (4064) and TP4 (8128).
+    (4096, 8192): frozenset({2048, 3072, 4064, 4096, 8128}),
+    (8192, 4096): frozenset({2048, 3072, 4064, 4096, 8128}),
+    # Gathered Ulysses QKV: the shard widths of 2K-8K passes and the QKV chunks of a pipelined 16K (1536, 2560)
+    # or 32512-token (2032) chunk's shard.
+    (18432, 8192): frozenset({512, 1024, 1536, 2032, 2048, 2560}),
     # Gathered Ulysses O: shard widths and pipelined row blocks.
-    (8192, 8192): frozenset({768, 1024, 1280, 1536, 2560}),
+    (8192, 8192): frozenset({768, 1024, 1280, 1536, 2032, 2560}),
 }
 # [N, K] -> launch of aiter's FlyDSL preshuffle a8w8 GEMM (tile_m, tile_n, tile_k, async copy, waves per EU, LDS
 # stages) for a weight kept in its preshuffle layout (``preshuffle_weight``): the full-width QKV / O projections
