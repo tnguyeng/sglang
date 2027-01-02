@@ -657,6 +657,13 @@ def _validate_kv_cache_dtype_skip_layers(server_args: Any) -> None:
         raise ValueError(f"{flag} with trtllm_mha requires Blackwell SM100.")
 
 
+def _local_worker_gpu_sms(cfg: Any) -> list[int]:
+    """Compute capability (SM) of each local GPU the launcher places a worker
+    on: every local PP stage and TP rank, per DP replica (attention DP is one
+    TP group). Ray places its workers itself, so there is nothing to probe here."""
+    return [get_device_sm(gpu_id) for gpu_id in local_worker_gpu_ids(cfg)]
+
+
 def handle_cache_compatibility(server_args: Any) -> None:
     cfg = resolving_view(server_args)
     _validate_kv_cache_dtype_skip_layers(server_args)
