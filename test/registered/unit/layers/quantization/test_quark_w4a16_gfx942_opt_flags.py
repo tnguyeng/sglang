@@ -6,6 +6,10 @@ two MiniMax-M3.1-Flash and three Qwen4-35B-A3B shapes, check which constraints
 each GEMM call sees, check that a caller's own triton_kernels flags or constraints
 take precedence, and on gfx942 compare tuned and default outputs: across MiniMax's
 512 / 513 token cutoff, where the tile size changes, and in every Qwen4 bucket.
+two MiniMax-M3.1-Flash and two GLM-5.4 shapes, check which constraints each GEMM
+call sees, check that a caller's own triton_kernels flags or constraints take
+precedence, and on gfx942 compare tuned and default outputs across MiniMax's
+512 / 513 token cutoff, where the tile size changes.
 """
 
 import sys
@@ -53,7 +57,9 @@ QWEN4_EXPERTS, QWEN4_HIDDEN, QWEN4_TOP_K = 256, 2048, 8
 QWEN4_SHAPES = {
     f"qwen4_tp{tp}": (QWEN4_EXPERTS, QWEN4_HIDDEN, 512 // tp) for tp in (1, 2, 4)
 }
-TABLE_SHAPES = {**SHAPES, **QWEN4_SHAPES}
+# GLM-5.4 MXFP4: 256 routed experts, hidden 6144, intermediate 2048 split over TP.
+GLM54_SHAPES = {f"glm54_tp{tp}": (256, 6144, 2048 // tp) for tp in (4, 8)}
+TABLE_SHAPES = {**SHAPES, **QWEN4_SHAPES, **GLM54_SHAPES}
 GEMMS = ("w13", "w2")
 
 # (num_tokens, bucket): both sides of every cutoff, then the open-ended last bucket.
@@ -91,6 +97,9 @@ EMPTY_ENTRIES = (
     ("qwen4_tp4", "w13", 1),
     ("qwen4_tp4", "w13", 512),
     ("qwen4_tp4", "w2", 1),
+    ("glm54_tp4", "w2", 8192),
+    ("glm54_tp4", "w2", 16384),
+    ("glm54_tp8", "w2", 1024),
 )
 
 _needs_hip_triton_kernels = unittest.skipUnless(

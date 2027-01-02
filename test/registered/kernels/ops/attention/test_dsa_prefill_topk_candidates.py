@@ -242,5 +242,61 @@ def test_wide_ties(k, dtype):
     run(scores, indices, count, thr, k)
 
 
+def test_deterministic_fp32_and_bf16():
+    """Deterministic mode breaks ties by smallest key index, folds -0.0 into +0.0, and sorts ascending."""
+    _requires_sm100()
+    gen = torch.Generator(device="cuda").manual_seed(29)
+    cap = TOPK_CANDIDATES_CAP
+
+    def exact_ref(scores_r, indices_r, n, k, off, bf16):
+        if n == 0:
+            return torch.full((k,), -1, dtype=torch.int32, device="cuda")
+        s = scores_r[:n].to(torch.bfloat16).float() if bf16 else scores_r[:n].float()
+        s = torch.where(s == 0.0, torch.zeros_like(s), s)
+        idx = indices_r[:n]
+        take = min(n, k)
+        # Sort by (-score, key_idx) via CPU lexicographic sort (n <= 12288).
+        s_cpu, i_cpu = s.cpu().tolist(), idx.cpu().tolist()
+        order = sorted(range(n), key=lambda p: (-s_cpu[p], i_cpu[p]))[:take]
+        chosen = sorted(i_cpu[p] for p in order)
+        out = [v + off for v in chosen] + [-1] * (k - take)
+        return torch.tensor(out, dtype=torch.int32, device="cuda")
+
+    for k in (512, 2048):
+        counts = [k // 2, 4096, 3000, cap]
+        scores, indices, count, thr = make_rows(4, k, counts, gen)
+        # Row 1: moderate tie at pivot (~120 ties)
+        s1 = scores[1, :4096]
+        o1 = s1.argsort(descending=True)
+        s1[o1[k - 60 : k + 60]] = s1[o1[k - 1]].item()
+        thr[1] = s1.min().half().float()
+        # Row 2: signed-zero wide ties (~900 ties)
+        s2 = scores[2, :3000]
+        s2[: k - 80], s2[k - 80 : k + 820], s2[k - 80 : k + 820 : 2] = 5.0, 0.0, -0.0
+        thr[2] = s2.min().half().float()
+        # Row 3: all-equal full slab (cap ties)
+        scores[3].zero_()
+        thr[3] = 0.0
+        off = torch.tensor([0, 17, 100, 31], dtype=torch.int32, device="cuda")
+
+        perm_s, perm_i = scores.clone(), indices.clone()
+        for r, n in enumerate(counts):
+            p = torch.randperm(n, device="cuda", generator=gen)
+            perm_s[r, :n], perm_i[r, :n] = scores[r, :n][p], indices[r, :n][p]
+
+        for bf16 in (False, True):
+            fn = topk_candidates_bf16 if bf16 else topk_candidates_fp32
+            s_in = scores.to(torch.bfloat16) if bf16 else scores
+            ps_in = perm_s.to(torch.bfloat16) if bf16 else perm_s
+            out1 = torch.empty((4, k), dtype=torch.int32, device="cuda")
+            out2 = torch.empty((4, k), dtype=torch.int32, device="cuda")
+            fn(s_in, indices, count, thr, out1, out_offsets=off, deterministic=True)
+            fn(ps_in, perm_i, count, thr, out2, out_offsets=off, deterministic=True)
+            assert torch.equal(out1, out2)
+            for r, n in enumerate(counts):
+                exp = exact_ref(scores[r], indices[r], n, k, int(off[r].item()), bf16)
+                assert torch.equal(out1[r], exp), f"bf16={bf16} k={k} row={r}"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))

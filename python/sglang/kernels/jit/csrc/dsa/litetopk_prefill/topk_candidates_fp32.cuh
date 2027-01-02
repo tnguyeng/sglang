@@ -34,6 +34,7 @@
 
 #include "topk_candidates_common.cuh"
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 
 namespace sglang {
@@ -71,7 +72,7 @@ struct TopKCandidatesFP32Params {
 
 // The fp32 candidate top-k of one row: one CTA of 256 threads per row, `run` is the kernel body.
 // kTopK_ Selected elements per row (512 / 1024 / 2048).
-template <uint32_t kTopK_>
+template <uint32_t kTopK_, bool kDeterministic = false>
 struct TopKCandidatesFP32Impl {
   static constexpr uint32_t kTopK = kTopK_;
   static constexpr uint32_t kBlockSize = 256;
@@ -139,8 +140,7 @@ struct TopKCandidatesFP32Impl {
   }
 
   SGL_DEVICE static uint32_t order_key(float score) {
-    const uint32_t bits = __float_as_uint(score);
-    return bits ^ (static_cast<uint32_t>(static_cast<int32_t>(bits) >> 31) | 0x80000000u);
+    return topk_cands::fp32_order_key<kDeterministic, false>(score);
   }
 
   // ---- stages ------------------------------------------------------------------------------
@@ -399,13 +399,43 @@ struct TopKCandidatesFP32Impl {
         active = b == bin;
       }
     }
+    if constexpr (kDeterministic) {
+      const uint32_t inv_id = static_cast<uint32_t>(tie);
+#pragma unroll 1
+      for (uint32_t round = 0; round < 4 && total > remain; ++round) {
+        const uint32_t shift = 24 - 8 * round;
+        const auto hist = r.hist[round % 2];
+        if (active) atomicAdd(&hist[(inv_id >> shift) & 0xFFu], 1u);
+        r.hist[(round + 1) % 2][tx] = 0;
+        __syncthreads();
+        const uint32_t cnt = hist[tx];
+        const uint32_t inc = topk_cands::prefix_sum(cnt);
+        if (lane_id == device::kWarpThreads - 1) smem.warp_sums[warp_id] = inc;
+        __syncthreads();
+        uint32_t prefix = inc;
+        for (uint32_t w = 0; w < warp_id; ++w) {
+          prefix += smem.warp_sums[w];
+        }
+        const uint32_t above = total - prefix;
+        if (above < remain && above + cnt >= remain) r.match[0] = tx, r.match[1] = above, r.match[2] = cnt;
+        __syncthreads();
+        const uint32_t bin = r.match[0];
+        remain -= r.match[1];
+        total = r.match[2];
+        if (active) {
+          const uint32_t b = (inv_id >> shift) & 0xFFu;
+          if (b > bin) ids[atomicAdd(&r.counter, 1u)] = static_cast<int32_t>(~inv_id);
+          active = b == bin;
+        }
+      }
+    }
     if (active) {
       const uint32_t slot = atomicAdd(&r.eq_counter, 1u);
       if (slot < remain) ids[quota - remain + slot] = static_cast<int32_t>(~static_cast<uint32_t>(tie));
     }
   }
 
-  SGL_DEVICE void select_row(int32_t* ids) {
+  SGL_DEVICE void select_row(int32_t* ids, const int32_t* indices_row) {
     auto& r = smem.radix;
     uint32_t prefix = 0, remain = kTopK, total = n;
     r.hist[0][tx] = 0;
@@ -437,13 +467,64 @@ struct TopKCandidatesFP32Impl {
       remain -= r.match[1];
       total = r.match[2];
     }
-    for (uint32_t i = tx; i < n; i += kBlockSize) {
-      const uint32_t key = order_key(row[i]);
-      if (key > prefix) {
-        ids[atomicAdd(&r.counter, 1u)] = static_cast<int32_t>(i);
-      } else if (key == prefix) {
-        const uint32_t slot = atomicAdd(&r.eq_counter, 1u);
-        if (slot < remain) ids[kTopK - remain + slot] = static_cast<int32_t>(i);
+    if constexpr (kDeterministic) {
+      uint32_t id_prefix = 0, id_remain = remain, id_total = total;
+      uint32_t id_rounds = 0;
+#pragma unroll 1
+      for (uint32_t round = 0; round < 4 && id_total > id_remain; ++round) {
+        const uint32_t shift = 24 - 8 * round;
+        const uint32_t matched = round == 0 ? 0u : ~0u << (shift + 8);
+        const auto hist = r.hist[round % 2];
+        for (uint32_t i = tx; i < n; i += kBlockSize) {
+          if (order_key(row[i]) == prefix) {
+            const uint32_t inv_id = ~static_cast<uint32_t>(indices_row[i]);
+            if (((inv_id ^ id_prefix) & matched) == 0) atomicAdd(&hist[(inv_id >> shift) & 0xFFu], 1u);
+          }
+        }
+        r.hist[(round + 1) % 2][tx] = 0;
+        __syncthreads();
+        const uint32_t cnt = hist[tx];
+        const uint32_t inc = topk_cands::prefix_sum(cnt);
+        if (lane_id == device::kWarpThreads - 1) smem.warp_sums[warp_id] = inc;
+        __syncthreads();
+        uint32_t below = inc;
+        for (uint32_t w = 0; w < warp_id; ++w) {
+          below += smem.warp_sums[w];
+        }
+        const uint32_t above = id_total - below;
+        if (above < id_remain && above + cnt >= id_remain) r.match[0] = tx, r.match[1] = above, r.match[2] = cnt;
+        __syncthreads();
+        id_prefix |= r.match[0] << shift;
+        id_remain -= r.match[1];
+        id_total = r.match[2];
+        id_rounds = round + 1;
+      }
+      const uint32_t id_mask = id_rounds == 0 ? 0u : (~0u << (32u - 8u * id_rounds));
+      for (uint32_t i = tx; i < n; i += kBlockSize) {
+        const uint32_t key = order_key(row[i]);
+        if (key > prefix) {
+          ids[atomicAdd(&r.counter, 1u)] = indices_row[i];
+        } else if (key == prefix) {
+          const int32_t key_idx = indices_row[i];
+          const uint32_t inv_id = ~static_cast<uint32_t>(key_idx);
+          const uint32_t hi = inv_id & id_mask;
+          if (hi > id_prefix) {
+            ids[atomicAdd(&r.counter, 1u)] = key_idx;
+          } else if (hi == id_prefix) {
+            const uint32_t slot = atomicAdd(&r.eq_counter, 1u);
+            if (slot < id_remain) ids[kTopK - id_remain + slot] = key_idx;
+          }
+        }
+      }
+    } else {
+      for (uint32_t i = tx; i < n; i += kBlockSize) {
+        const uint32_t key = order_key(row[i]);
+        if (key > prefix) {
+          ids[atomicAdd(&r.counter, 1u)] = static_cast<int32_t>(i);
+        } else if (key == prefix) {
+          const uint32_t slot = atomicAdd(&r.eq_counter, 1u);
+          if (slot < remain) ids[kTopK - remain + slot] = static_cast<int32_t>(i);
+        }
       }
     }
   }
@@ -485,7 +566,31 @@ struct TopKCandidatesFP32Impl {
     __syncthreads();
 
     if (n <= kTopK) {
-      static_loop<kTopK, kBlockSize>(tx, [&](uint32_t t) { out[t] = t < n ? indices_row[t] + off : -1; });
+      if constexpr (kDeterministic) {
+        constexpr uint32_t kQuads = kTopK / 4;
+        constexpr uint32_t kPerThread = host::div_ceil(kQuads, kBlockSize);
+#pragma unroll
+        for (uint32_t r = 0; r < kPerThread; ++r) {
+          const uint32_t q4 = r * kBlockSize + tx;
+          if (q4 < kQuads) {
+            AlignedVector<int32_t, 4> v;
+            const uint32_t base = 4 * q4;
+            if (base + 4 <= n) {
+              v.load(indices_row, q4);
+            } else {
+#pragma unroll
+              for (uint32_t i = 0; i < 4; ++i) {
+                v[i] = base + i < n ? indices_row[base + i] : INT_MAX;
+              }
+            }
+            v.store(smem.sel.ids, q4);
+          }
+        }
+        __syncthreads();
+        topk_cands::sort_and_store_selected_ids<kTopK, kBlockSize, true>(smem.sel.ids, out, off, tx, lane_id);
+      } else {
+        static_loop<kTopK, kBlockSize>(tx, [&](uint32_t t) { out[t] = t < n ? indices_row[t] + off : -1; });
+      }
       if (warp_id == 0 && warp::elect_one_lane()) {
         ptx::mbar_wait_parity(&smem.full_bar[0], 0);
       }
@@ -589,39 +694,78 @@ struct TopKCandidatesFP32Impl {
     const uint32_t num_ties = smem.emit_counter >> 16;
     const auto tie_ids = smem.sel.ids + count_above;
     if (num_ties > kTieCap) {
-      select_row(smem.sel.ids);
-    } else if (num_ties <= quota) {
-      if (tx < num_ties) tie_ids[tx] = static_cast<int32_t>(~static_cast<uint32_t>(smem.sel.tie_key[tx]));
-    } else if (num_ties <= kWarpThreads) {
-      rank_ties<1>(tie_ids, num_ties, quota);
-    } else if (num_ties <= 2 * kWarpThreads) {
-      rank_ties<2>(tie_ids, num_ties, quota);
+      select_row(smem.sel.ids, indices_row);
     } else {
-      radix_ties(tie_ids, num_ties, quota);
+      if constexpr (kDeterministic) {
+        if (tx < num_ties) {
+          const uint64_t tk = smem.sel.tie_key[tx];
+          const uint32_t pos = ~static_cast<uint32_t>(tk);
+          const uint32_t key_idx = static_cast<uint32_t>(indices_row[pos]);
+          smem.sel.tie_key[tx] = (tk & 0xFFFFFFFF00000000ull) | ~key_idx;
+        }
+        __syncthreads();
+      }
+      if (num_ties <= quota) {
+        if (tx < num_ties) tie_ids[tx] = static_cast<int32_t>(~static_cast<uint32_t>(smem.sel.tie_key[tx]));
+      } else if (num_ties <= kWarpThreads) {
+        rank_ties<1>(tie_ids, num_ties, quota);
+      } else if (num_ties <= 2 * kWarpThreads) {
+        rank_ties<2>(tie_ids, num_ties, quota);
+      } else {
+        radix_ties(tie_ids, num_ties, quota);
+      }
     }
     __syncthreads();
 
     // ---- gather: quads of selected positions -> key indices (+ offset) -> out ----
     constexpr uint32_t kQuads = kTopK / 4;
     constexpr uint32_t kPerThread = host::div_ceil(kQuads, kBlockSize);
-    AlignedVector<int32_t, 4> res[kPerThread];
+    if constexpr (kDeterministic) {
+      if (num_ties <= kTieCap) {
+        // Issue all above-pivot index gathers in flight before writing back to smem.sel.ids.
+        AlignedVector<int32_t, 4> res[kPerThread];
 #pragma unroll
-    for (uint32_t r = 0; r < kPerThread; ++r) {
-      const uint32_t q4 = r * kBlockSize + tx;
-      if (q4 < kQuads) {
-        AlignedVector<int32_t, 4> ids;
-        ids.load(smem.sel.ids, q4);
+        for (uint32_t r = 0; r < kPerThread; ++r) {
+          const uint32_t q4 = r * kBlockSize + tx;
+          const uint32_t base = 4 * q4;
+          if (q4 < kQuads && base < count_above) {
+            AlignedVector<int32_t, 4> ids;
+            ids.load(smem.sel.ids, q4);
 #pragma unroll
-        for (uint32_t i = 0; i < 4; ++i) {
-          const auto id = static_cast<uint32_t>(ids[i]);
-          res[r][i] = id < n ? indices_row[id] + off : -1;
+            for (uint32_t i = 0; i < 4; ++i) {
+              res[r][i] = base + i < count_above ? indices_row[static_cast<uint32_t>(ids[i])] : ids[i];
+            }
+          }
+        }
+#pragma unroll
+        for (uint32_t r = 0; r < kPerThread; ++r) {
+          const uint32_t q4 = r * kBlockSize + tx;
+          const uint32_t base = 4 * q4;
+          if (q4 < kQuads && base < count_above) res[r].store(smem.sel.ids, q4);
+        }
+        __syncthreads();
+      }
+      topk_cands::sort_and_store_selected_ids<kTopK, kBlockSize>(smem.sel.ids, out, off, tx, lane_id);
+    } else {
+      AlignedVector<int32_t, 4> res[kPerThread];
+#pragma unroll
+      for (uint32_t r = 0; r < kPerThread; ++r) {
+        const uint32_t q4 = r * kBlockSize + tx;
+        if (q4 < kQuads) {
+          AlignedVector<int32_t, 4> ids;
+          ids.load(smem.sel.ids, q4);
+#pragma unroll
+          for (uint32_t i = 0; i < 4; ++i) {
+            const auto id = static_cast<uint32_t>(ids[i]);
+            res[r][i] = id < n ? indices_row[id] + off : -1;
+          }
         }
       }
-    }
 #pragma unroll
-    for (uint32_t r = 0; r < kPerThread; ++r) {
-      const uint32_t q4 = r * kBlockSize + tx;
-      if (q4 < kQuads) res[r].store(out, q4);
+      for (uint32_t r = 0; r < kPerThread; ++r) {
+        const uint32_t q4 = r * kBlockSize + tx;
+        if (q4 < kQuads) res[r].store(out, q4);
+      }
     }
   }
 };
@@ -645,9 +789,9 @@ __global__ __launch_bounds__(Impl::kBlockSize, Impl::kOccupancy)  //
   impl.run(params);
 }
 
-template <uint32_t kTopK>
+template <uint32_t kTopK, bool kDeterministic = false>
 struct TopKCandidatesFP32Kernel {
-  using C = TopKCandidatesFP32Impl<kTopK>;
+  using C = TopKCandidatesFP32Impl<kTopK, kDeterministic>;
   static constexpr auto kernel = topk_candidates_fp32_kernel<C>;
 
   static void
