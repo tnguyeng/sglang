@@ -269,6 +269,17 @@ def _load_mha_v4():
 # because its output differs from fmha v3 at BF16 rounding, and a 40-step Wan2.2 run
 # has not matched the default path yet.
 _ROCM_MHA_V4_ENABLED = envs.SGLANG_ROCM_MHA_V4
+# gfx950 only; aiter builds before the head-dim-256 kernels lack the constant
+_MHA_V4_HD256 = getattr(_MHA_V4, "MHA_V4_HD256", None)
+
+
+def _mha_v4_takes(q: torch.Tensor, return_lse: bool) -> bool:
+    """BF16 head dim 128, or 256 without LSE (its LSE is unvalidated)."""
+    if _MHA_V4 is None or q.dtype != torch.bfloat16:
+        return False
+    head_dim = q.shape[-1]
+    return head_dim == 128 or (head_dim == _MHA_V4_HD256 and not return_lse)
+
 
 # Split the final partial wave of the batch kernel across key ranges.
 _TAIL_MAX_TILES = 96
@@ -292,8 +303,8 @@ def _tail_split_rows(
 def _flash(q, k, v, softmax_scale, return_lse=False, out=None):
     """Non-causal BSHD attention, written into ``out`` when given; with
     return_lse also the [B, H, S] softmax LSE. q/k/v need a unit-stride head
-    dim only. MHA v4 for BF16 head dim 128, else fmha v3."""
-    if _MHA_V4 is not None and q.dtype == torch.bfloat16 and q.shape[-1] == 128:
+    dim only. MHA v4 where _mha_v4_takes, else fmha v3."""
+    if _mha_v4_takes(q, return_lse):
         result = _mha_v4_bf16_packed(
             q, k, v, softmax_scale, out=out, return_lse=return_lse
         )
@@ -419,6 +430,23 @@ class AITerImpl(AttentionImpl):
         support the current shapes, in which case the caller falls back to the
         (compilable) BF16 path.
         """
+        h_q, d_q = query.shape[2:]
+        h_kv, d_k = key.shape[2:]
+        d_v = value.shape[-1]
+        if not _can_use_fmha_fp8_prefill(d_q, d_k, d_v, h_q, h_kv):
+            logger.warning_once(
+                "FP8 FMHA prefill unsupported for this shape (need gfx950-class AITER, "
+                "full MHA, q/k/v head_dim=%d; got q=%d, k=%d, v=%d, num_heads=%d, "
+                "num_kv_heads=%d). Falling back to BF16.",
+                _FMHA_FP8_HEAD_DIM,
+                d_q,
+                d_k,
+                d_v,
+                h_q,
+                h_kv,
+            )
+            return None
+
         if query.dtype != _fp8_dtype:
             q_fp8, q_scale = _per_tensor_quant_fp8(query)
             k_fp8, k_scale = _per_tensor_quant_fp8(key)
@@ -428,36 +456,16 @@ class AITerImpl(AttentionImpl):
             one = torch.tensor(1.0, dtype=torch.float32, device=query.device)
             q_scale = k_scale = v_scale = one
 
-        d_q = q_fp8.shape[-1]
-        d_k = k_fp8.shape[-1]
-        d_v = v_fp8.shape[-1]
-        h_q = q_fp8.shape[2]
-        h_kv = k_fp8.shape[2]
-
-        if _can_use_fmha_fp8_prefill(d_q, d_k, d_v, h_q, h_kv):
-            return _fmha_fp8_prefill_attention(
-                q_fp8,
-                k_fp8,
-                v_fp8,
-                softmax_scale=self.softmax_scale,
-                is_causal=self.causal,
-                q_scale=q_scale,
-                k_scale=k_scale,
-                v_scale=v_scale,
-            )
-
-        logger.warning_once(
-            "FP8 FMHA prefill unsupported for this shape (need gfx950-class AITER, "
-            "full MHA, q/k/v head_dim=%d; got q=%d, k=%d, v=%d, num_heads=%d, "
-            "num_kv_heads=%d). Falling back to BF16.",
-            _FMHA_FP8_HEAD_DIM,
-            d_q,
-            d_k,
-            d_v,
-            h_q,
-            h_kv,
+        return _fmha_fp8_prefill_attention(
+            q_fp8,
+            k_fp8,
+            v_fp8,
+            softmax_scale=self.softmax_scale,
+            is_causal=self.causal,
+            q_scale=q_scale,
+            k_scale=k_scale,
+            v_scale=v_scale,
         )
-        return None
 
     def forward(
         self,
@@ -505,15 +513,14 @@ class AITerImpl(AttentionImpl):
         return_lse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if (
-            _ROCM_MHA_V4_ENABLED
-            and _MHA_V4 is not None
-            and not return_lse
+            not return_lse
             and not self.causal
             and self.dropout_p == 0.0
             and self.window_size == (-1, -1)
-            and query.dtype == torch.bfloat16
-            and query.shape[-1] == 128
             and key.shape[2] == query.shape[2]
+            # head dim 128 is opt-in (_ROCM_MHA_V4_ENABLED); 256 is the default
+            and (_ROCM_MHA_V4_ENABLED or query.shape[-1] != 128)
+            and _mha_v4_takes(query, return_lse)
         ):
             return _flash(query, key, value, self.softmax_scale)
         extra = (
